@@ -411,25 +411,38 @@ function useSsl(url: string): boolean {
   }
 }
 
-function poolOptions(url: string) {
-  return {
-    connectionString: url,
-    ...(useSsl(url) ? { ssl: { rejectUnauthorized: false } } : {}),
+/**
+ * Is DATABASE_URL usable right now? Quick fail-fast probe that also returns
+ * the underlying driver error, so a broken production deploy reports *why*
+ * (DNS, TLS, auth) instead of a generic "unreachable".
+ */
+async function probeDatabase(
+  url: string,
+  timeoutMs = 5000
+): Promise<{ ok: boolean; error?: string; ssl?: boolean }> {
+  if (!url) return { ok: false, error: 'DATABASE_URL is not set' };
+  const attempt = async (ssl: boolean) => {
+    const probe = new Pool({
+      connectionString: url,
+      ...(ssl ? { ssl: { rejectUnauthorized: false } } : {}),
+      max: 1,
+      connectionTimeoutMillis: timeoutMs,
+    });
+    try {
+      await probe.query('SELECT 1');
+      return { ok: true as const, ssl };
+    } catch (err) {
+      return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      await probe.end().catch(() => {});
+    }
   };
-}
 
-/** Is DATABASE_URL usable right now? Quick fail-fast probe. */
-async function probeDatabase(url: string, timeoutMs = 2500): Promise<boolean> {
-  if (!url) return false;
-  const probe = new Pool({ ...poolOptions(url), max: 1, connectionTimeoutMillis: timeoutMs });
-  try {
-    await probe.query('SELECT 1');
-    return true;
-  } catch {
-    return false;
-  } finally {
-    await probe.end().catch(() => {});
-  }
+  const first = await attempt(useSsl(url));
+  if (first.ok || useSsl(url)) return first;
+  // Internal hostname refused without TLS — some providers require it anyway.
+  const retry = await attempt(true);
+  return retry.ok ? retry : { ...first, error: `${first.error}; with ssl: ${retry.error}` };
 }
 
 export async function initDb(): Promise<void> {
@@ -438,17 +451,23 @@ export async function initDb(): Promise<void> {
   let url = env.databaseUrl;
   let usedEmbedded = false;
 
+  const probe = env.embeddedDb ? null : await probeDatabase(url);
+
   if (env.embeddedDb) {
     // Explicitly requested (dev/tests) — skip the probe entirely.
     console.log('[db] WORKLINK_EMBEDDED_DB=1 — booting embedded Postgres…');
-  } else if (!(await probeDatabase(url))) {
+  } else if (!probe?.ok) {
     // In production there is no embedded Postgres binary and booting one would
     // hang the process forever (Render then waits and returns an empty 502).
     // Fail loudly so the platform log says why.
     if (env.isProd) {
+      let host = 'unset';
+      try {
+        host = url ? new URL(url).host : 'unset';
+      } catch { /* keep default */ }
       throw new Error(
-        `Cannot reach DATABASE_URL (${url ? new URL(url).host : 'unset'}) — ` +
-          'check that the database is provisioned and its connection string is wired to this service.'
+        `Cannot reach DATABASE_URL (${host}): ${probe?.error ?? 'unknown error'}` +
+          ' — check that the database is provisioned, in the same region, and its connection string is wired to this service.'
       );
     }
     console.log('[db] DATABASE_URL not reachable — booting embedded Postgres…');
@@ -465,8 +484,11 @@ export async function initDb(): Promise<void> {
     usedEmbedded = true;
   }
 
+  // Reuse the TLS decision the probe proved works.
+  const needsSsl = probe?.ok ? probe.ssl === true : useSsl(url);
   pool = new Pool({
-    ...poolOptions(url),
+    connectionString: url,
+    ...(needsSsl ? { ssl: { rejectUnauthorized: false } } : {}),
     max: env.isTest ? 5 : 10,
     idleTimeoutMillis: 30_000,
   });
