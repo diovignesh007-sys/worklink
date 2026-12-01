@@ -7,6 +7,13 @@ const nextConfig = {
     remotePatterns: [{ protocol: 'http', hostname: 'localhost' }, { protocol: 'https', hostname: '**' }],
   },
   eslint: { ignoreDuringBuilds: true },
+  // Serve the API from this origin: the browser then never makes a cross-site
+  // request, so there is no CORS preflight and the refresh cookie is
+  // first-party (third-party cookie blocking would otherwise drop it).
+  async rewrites() {
+    const apiOrigin = process.env.API_ORIGIN ?? 'http://localhost:4000';
+    return [{ source: '/api/v1/:path*', destination: `${apiOrigin}/api/v1/:path*` }];
+  },
   async headers() {
     return [
       {

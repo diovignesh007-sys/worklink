@@ -396,10 +396,32 @@ async function startEmbeddedPostgres(dbName: string): Promise<{ port: number; st
   return { port: PG_DATA_PORT, stop: () => cluster.stop() };
 }
 
+/**
+ * Does this DATABASE_URL need TLS? Managed providers (Render, Heroku, Neon…)
+ * expose an external hostname and require SSL; container-internal hostnames
+ * (Render's `dpg-xxxx-a`, Docker's `db`) have no dots and do not.
+ */
+function useSsl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname;
+    if (!host || host === 'localhost' || host === '127.0.0.1' || host === '::1') return false;
+    return host.includes('.');
+  } catch {
+    return false;
+  }
+}
+
+function poolOptions(url: string) {
+  return {
+    connectionString: url,
+    ...(useSsl(url) ? { ssl: { rejectUnauthorized: false } } : {}),
+  };
+}
+
 /** Is DATABASE_URL usable right now? Quick fail-fast probe. */
 async function probeDatabase(url: string, timeoutMs = 2500): Promise<boolean> {
   if (!url) return false;
-  const probe = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: timeoutMs });
+  const probe = new Pool({ ...poolOptions(url), max: 1, connectionTimeoutMillis: timeoutMs });
   try {
     await probe.query('SELECT 1');
     return true;
@@ -416,7 +438,19 @@ export async function initDb(): Promise<void> {
   let url = env.databaseUrl;
   let usedEmbedded = false;
 
-  if (env.embeddedDb || !(await probeDatabase(url))) {
+  if (env.embeddedDb) {
+    // Explicitly requested (dev/tests) — skip the probe entirely.
+    console.log('[db] WORKLINK_EMBEDDED_DB=1 — booting embedded Postgres…');
+  } else if (!(await probeDatabase(url))) {
+    // In production there is no embedded Postgres binary and booting one would
+    // hang the process forever (Render then waits and returns an empty 502).
+    // Fail loudly so the platform log says why.
+    if (env.isProd) {
+      throw new Error(
+        `Cannot reach DATABASE_URL (${url ? new URL(url).host : 'unset'}) — ` +
+          'check that the database is provisioned and its connection string is wired to this service.'
+      );
+    }
     console.log('[db] DATABASE_URL not reachable — booting embedded Postgres…');
     // Use the database name from DATABASE_URL so tests (worklink_test) get
     // their own isolated database instead of sharing the dev one.
@@ -432,7 +466,7 @@ export async function initDb(): Promise<void> {
   }
 
   pool = new Pool({
-    connectionString: url,
+    ...poolOptions(url),
     max: env.isTest ? 5 : 10,
     idleTimeoutMillis: 30_000,
   });

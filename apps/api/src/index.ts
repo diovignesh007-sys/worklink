@@ -34,6 +34,13 @@ declare module 'fastify' {
 /** Shared holder for the realtime bus; bound in start(), null before that. */
 export const chatDeps: { ws: import('./services/chat-service.js').WsDeps | null } = { ws: null };
 
+/**
+ * Database readiness, exposed on /health. The HTTP listener opens before the
+ * database is initialized so platform health checks never wait on a possibly
+ * hung DB connection (Render reports that as an empty, never-answering port).
+ */
+export const dbStatus: { ready: boolean; error: string | null } = { ready: false, error: null };
+
 export async function buildApp() {
   const app = Fastify({
     logger: { level: env.logLevel, transport: env.isProd ? undefined : { target: 'pino-pretty' } },
@@ -90,7 +97,12 @@ export async function buildApp() {
     reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Route not found' } });
   });
 
-  app.get('/api/v1/health', async () => ({ status: 'ok', time: new Date().toISOString() }));
+  app.get('/api/v1/health', async () => ({
+    status: 'ok',
+    time: new Date().toISOString(),
+    db: dbStatus.ready ? 'ready' : dbStatus.error ? 'error' : 'starting',
+    ...(dbStatus.error ? { dbError: dbStatus.error } : {}),
+  }));
   app.get('/api/v1/openapi.json', async () => openApiSpec);
 
   const prefix = '/api/v1';
@@ -112,9 +124,12 @@ export async function buildApp() {
   return app;
 }
 
-export async function start() {
+async function initializeDatabase(): Promise<void> {
+  const started = Date.now();
   await initDb();
+  console.log(`[api] database connected in ${Date.now() - started}ms`);
   await runMigrations();
+  console.log(`[api] migrations applied in ${Date.now() - started}ms`);
   await initKv();
 
   // Fresh deployments get demo content automatically (skips when demo user
@@ -127,7 +142,12 @@ export async function start() {
       console.warn('[api] seed-on-boot skipped:', err instanceof Error ? err.message : err);
     }
   }
+  dbStatus.ready = true;
+  dbStatus.error = null;
+  console.log(`[api] database ready in ${Date.now() - started}ms`);
+}
 
+export async function start() {
   const app = await buildApp();
 
   // Attach Socket.IO to the raw server and wire chat + bus
@@ -141,14 +161,22 @@ export async function start() {
     sweepExpiredJobs().catch(() => undefined);
   }, 60 * 60 * 1000);
 
+  // Open the port first, then initialize the database: whatever happens in
+  // there (slow managed Postgres, missing DATABASE_URL) the platform still
+  // reaches /api/v1/health and reports the real reason instead of timing out.
   await app.listen({ port: env.apiPort, host: '0.0.0.0' });
   console.log(`[api] listening on :${env.apiPort} (docs at /docs)`);
+
+  initializeDatabase().catch((err) => {
+    dbStatus.error = err instanceof Error ? err.message : String(err);
+    app.log.error({ err }, '[api] database initialization failed');
+  });
 
   const shutdown = async () => {
     clearInterval(sweep);
     await app.close().catch(() => {});
-    await closeKv();
-    await closeDb();
+    await closeKv().catch(() => {});
+    await closeDb().catch(() => {});
     process.exit(0);
   };
   process.on('SIGINT', shutdown);

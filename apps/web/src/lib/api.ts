@@ -2,7 +2,8 @@
 
 import { WorkLinkClient } from '@worklink/types';
 
-const BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000/api/v1';
+// Same-origin by default: next.config rewrites /api/v1/* to API_ORIGIN.
+const BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? '/api/v1';
 
 let accessToken: string | null = null;
 

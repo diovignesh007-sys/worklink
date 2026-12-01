@@ -35,7 +35,7 @@ services:
       - key: CORS_ORIGIN
         value: https://worklink-web.onrender.com
       - key: API_BASE_URL
-        value: https://worklink-api.onrender.com/api/v1
+        value: https://worklink-api-799q.onrender.com/api/v1
       - key: JWT_ACCESS_SECRET
         generateValue: true
       - key: JWT_REFRESH_SECRET
@@ -66,8 +66,15 @@ services:
     envVars:
       - key: NODE_VERSION
         value: "20"
+      # Same-origin: /api/v1/* is proxied by the rewrite in next.config.mjs
       - key: NEXT_PUBLIC_API_BASE_URL
-        value: https://worklink-api.onrender.com/api/v1
+        value: /api/v1
+      # Build-time target for that rewrite
+      - key: API_ORIGIN
+        value: https://worklink-api-799q.onrender.com
+      # WebSockets bypass the rewrite, so the socket client needs it directly
+      - key: NEXT_PUBLIC_WS_URL
+        value: https://worklink-api-799q.onrender.com
       # Next needs these at build time for client bundles
       - key: NEXT_TELEMETRY_DISABLED
         value: "1"
